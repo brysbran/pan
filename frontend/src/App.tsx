@@ -25,6 +25,7 @@ export function App() {
   const [area, setArea] = useState<Station[] | null>(null)
   const [stations, setStations] = useState<Station[]>([])
   const [points, setPoints] = useState<Point[]>([])
+  const [stationTotal, setStationTotal] = useState<number | null>(null)
   const [coverage, setCoverage] = useState<number | null>(null)
   const [hasMore, setHasMore] = useState(false)
   const [catalogStatus, setCatalogStatus] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -90,6 +91,7 @@ export function App() {
     setCatalogStatus('loading')
     setStations([])
     setHasMore(false)
+    setStationTotal(null)
     async function load() {
       try {
         const options = { signal: controller.signal }
@@ -101,8 +103,9 @@ export function App() {
         setStations(result.stations)
         setHasMore(result.has_more)
         setPoints(markers)
+        if (typeof result.total === 'number') setStationTotal(result.total)
         if (!searchTerm) setCoverage(markers.length)
-        if (searchTerm || markers.length > 0) setCatalogStatus('ready')
+        if (searchTerm || result.stations.length > 0) setCatalogStatus('ready')
         else timer = window.setTimeout(load, 3000)
       } catch {
         if (!controller.signal.aborted) setCatalogStatus('error')
@@ -301,6 +304,8 @@ export function App() {
                 <h2>{area ? 'Stations here' : searchTerm ? 'Search results' : 'Discover stations'}</h2>
                 {area && <button className="text-button" onClick={() => setArea(null)}>Show all</button>}
               </div>
+              {!area && stationTotal !== null && catalogStatus === 'ready' && stationTotal > 0 &&
+                <p className="panel-description">{number.format(stationTotal)} {stationTotal === 1 ? 'station' : 'stations'}</p>}
               {selected && <div className="selection-card">
                 <span className={'station-art ' + stationColor(selected.id)}><AudioLines size={22} /></span>
                 <div className="selection-copy"><strong>{selected.name}</strong><small><MapPin size={12} /> {location(selected)}</small>

@@ -1,3 +1,5 @@
+export type StreamSource = { url: string; hls: boolean }
+
 export interface Station {
   id: string
   name: string
@@ -7,6 +9,7 @@ export interface Station {
   language: string
   tags: string
   stream_url: string
+  stream_sources?: StreamSource[]
   latitude: number | null
   longitude: number | null
 }
@@ -14,7 +17,7 @@ export interface Station {
 export type Point = Pick<Station, 'id' | 'name'> & { latitude: number; longitude: number }
 export type RankedStation = Station & { listeners: number }
 export type Account = { id: string; email: string; display_name: string }
-export type StationPage = { stations: Station[]; has_more: boolean }
+export type StationPage = { stations: Station[]; has_more: boolean; total: number }
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers)

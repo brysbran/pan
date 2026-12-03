@@ -1,18 +1,41 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, type Station } from './api'
+import type Hls from 'hls.js'
+import { api, type Station, type StreamSource } from './api'
 
 type Status = 'idle' | 'loading' | 'playing' | 'paused' | 'error'
 
+const STREAM_TIMEOUT = 12000
+
+type Connection = {
+  source: StreamSource
+  stationId: string
+  timer?: number
+  hls?: Hls
+  started: boolean
+  tryNext: () => void
+}
+
+function releaseConnection(connection: Connection) {
+  window.clearTimeout(connection.timer)
+  connection.hls?.destroy()
+}
+
 export function usePlayback(sessionKey: string | null, onChange: () => void) {
   const audio = useRef<HTMLAudioElement>(null)
-  const selection = useRef<Station | null>(null)
-  const attempt = useRef(0)
+  const connection = useRef<Connection | null>(null)
+  const lastPlayed = useRef<{ stationId: string; url: string } | null>(null)
   const activeStream = useRef<(() => void) | null>(null)
   const requests = useRef(Promise.resolve())
   const report = useRef(onChange)
   const [station, setStation] = useState<Station | null>(null)
   const [status, setStatus] = useState<Status>('idle')
   const [volume, setVolume] = useState(0.8)
+
+  useEffect(() => () => {
+    const current = connection.current
+    connection.current = null
+    if (current) releaseConnection(current)
+  }, [])
 
   useEffect(() => { report.current = onChange }, [onChange])
   useEffect(() => { if (audio.current) audio.current.volume = volume }, [volume])
@@ -51,34 +74,102 @@ export function usePlayback(sessionKey: string | null, onChange: () => void) {
     }
   }, [sessionKey, station, status])
 
-  function fail() {
+  function disconnect() {
+    const current = connection.current
+    connection.current = null
+    if (current) releaseConnection(current)
+    const element = audio.current
+    if (element) {
+      element.pause()
+      element.removeAttribute('src')
+      element.load()
+    }
     activeStream.current?.()
-    setStatus('error')
+  }
+
+  function watchConnection(current: Connection) {
+    if (current.timer === undefined) {
+      current.timer = window.setTimeout(current.tryNext, STREAM_TIMEOUT)
+    }
   }
 
   function play(next: Station) {
-    const element = audio.current
-    if (!element) return
-    const playAttempt = ++attempt.current
-    activeStream.current?.()
-    if (selection.current?.id !== next.id || element.error || status === 'error') {
-      element.src = next.stream_url
+    const selectedAudio = audio.current
+    if (!selectedAudio) return
+    const element = selectedAudio
+    const sources = next.stream_sources?.length ? [...next.stream_sources] : [{ url: next.stream_url, hls: false }]
+    const reconnected = new Set<string>()
+    const previous = lastPlayed.current
+    if (previous?.stationId === next.id) {
+      const index = sources.findIndex(source => source.url === previous.url)
+      if (index > 0) sources.unshift(...sources.splice(index, 1))
     }
-    selection.current = next
     setStation(next)
-    setStatus('loading')
-    void element.play().catch(() => {
-      if (attempt.current === playAttempt) fail()
-    })
+
+    function connect() {
+      disconnect()
+      const source = sources.shift()
+      if (!source) {
+        setStatus('error')
+        return
+      }
+
+      const current: Connection = {
+        source, stationId: next.id, started: false,
+        tryNext: () => {
+          if (connection.current !== current) return
+          if (current.started && !reconnected.has(source.url)) {
+            reconnected.add(source.url)
+            sources.push(source)
+          }
+          connect()
+        },
+      }
+      connection.current = current
+      setStatus('loading')
+      watchConnection(current)
+
+      function startPlayback() {
+        if (connection.current !== current) return
+        void element.play().catch(error => {
+          if (connection.current !== current) return
+          if (error instanceof DOMException && error.name === 'NotAllowedError') {
+            disconnect()
+            setStatus('error')
+          } else {
+            current.tryNext()
+          }
+        })
+      }
+
+      if (!source.hls || element.canPlayType('application/vnd.apple.mpegurl')) {
+        element.src = source.url
+        startPlayback()
+        return
+      }
+
+      void import('hls.js').then(({ default: HlsPlayer }) => {
+        if (connection.current !== current) return
+        if (!HlsPlayer.isSupported()) {
+          current.tryNext()
+          return
+        }
+        const hls = new HlsPlayer()
+        current.hls = hls
+        hls.on(HlsPlayer.Events.ERROR, (_event, data) => { if (data.fatal) current.tryNext() })
+        hls.once(HlsPlayer.Events.MEDIA_ATTACHED, startPlayback)
+        hls.loadSource(source.url)
+        hls.attachMedia(element)
+      }).catch(current.tryNext)
+    }
+    connect()
   }
 
   function toggle() {
     if (!station || !audio.current) return
     if (status === 'playing' || status === 'loading') {
-      attempt.current++
-      activeStream.current?.()
+      disconnect()
       setStatus('paused')
-      audio.current.pause()
     } else {
       play(station)
     }
@@ -87,14 +178,30 @@ export function usePlayback(sessionKey: string | null, onChange: () => void) {
   return {
     audio, station, status, volume, setVolume, play, toggle,
     events: {
-      onPlaying: () => { if (!audio.current?.paused) setStatus('playing') },
-      onWaiting: () => { if (!audio.current?.paused) setStatus('loading') },
-      onPause: () => {
-        activeStream.current?.()
-        setStatus(current => current === 'error' || current === 'idle' ? current : 'paused')
+      onPlaying: () => {
+        const current = connection.current
+        if (!current || audio.current?.paused !== false) return
+        window.clearTimeout(current.timer)
+        current.timer = undefined
+        current.started = true
+        lastPlayed.current = { stationId: current.stationId, url: current.source.url }
+        setStatus('playing')
       },
-      onEnded: fail,
-      onError: fail,
+      onWaiting: () => {
+        const current = connection.current
+        if (!current || audio.current?.paused !== false) return
+        watchConnection(current)
+        setStatus('loading')
+      },
+      onPause: () => {
+        const current = connection.current
+        const element = audio.current
+        if (!current?.started || !element?.paused || element.ended || element.error) return
+        disconnect()
+        setStatus('paused')
+      },
+      onEnded: () => { if (audio.current?.ended) connection.current?.tryNext() },
+      onError: () => { if (audio.current?.error) connection.current?.tryNext() },
     },
   }
 }

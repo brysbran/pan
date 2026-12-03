@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, Double, ForeignKey, Index, Text, func, text, true
+from sqlalchemy import CheckConstraint, DateTime, Double, ForeignKey, Index, Text, func, text, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -28,6 +28,17 @@ class Station(Base):
     votes: Mapped[int] = mapped_column()
 
     __table_args__ = (Index("station_popularity", votes.desc(), id),)
+
+
+class CatalogSync(Base):
+    __tablename__ = "catalog_sync"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_change_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_full_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (CheckConstraint("id = 1", name="catalog_sync_single_row"),)
 
 
 class Account(Base):
