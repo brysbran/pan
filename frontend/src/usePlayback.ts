@@ -97,7 +97,10 @@ export function usePlayback(sessionKey: string | null, onChange: () => void) {
     const selectedAudio = audio.current
     if (!selectedAudio) return
     const element = selectedAudio
-    const sources = next.stream_sources?.length ? [...next.stream_sources] : [{ url: next.stream_url, hls: false }]
+    const sources = (next.stream_sources?.length ? next.stream_sources : [{ url: next.stream_url, hls: false }])
+      .map((source, index) => source.proxy
+        ? { ...source, url: `/api/stations/${next.id}/stream/${index}` }
+        : source)
     const reconnected = new Set<string>()
     const previous = lastPlayed.current
     if (previous?.stationId === next.id) {

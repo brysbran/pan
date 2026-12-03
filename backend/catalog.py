@@ -75,14 +75,20 @@ def browser_sources(station):
             continue
         try:
             parts = urlsplit(url)
-            if parts.scheme != "https" or not parts.hostname or parts.username is not None:
+            if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
                 continue
             path = parts.path.lower()
         except ValueError:
             continue
-        if path.endswith(PLAYLIST_EXTENSIONS):
-            continue
-        sources[url] = {"url": url, "hls": is_hls or path.endswith(".m3u8")}
+        playlist = path.endswith(PLAYLIST_EXTENSIONS)
+        hls = is_hls or path.endswith(".m3u8")
+        sources[url] = {
+            "url": url,
+            "hls": hls,
+            # Browsers block mixed content and many streams reject cross-origin
+            # requests, so route HTTP, playlist, and HLS sources through the API.
+            "proxy": parts.scheme == "http" or playlist or hls,
+        }
     return list(sources.values())
 
 
@@ -99,6 +105,14 @@ def station_record(station):
     longitude = station.get("geo_long")
     if latitude is None or longitude is None or not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
         latitude = longitude = None
+    direct = next(
+        (
+            source["url"]
+            for source in sources
+            if not urlsplit(source["url"]).path.lower().endswith(PLAYLIST_EXTENSIONS)
+        ),
+        sources[0]["url"],
+    )
     return {
         "id": station_id,
         "name": name,
@@ -107,7 +121,7 @@ def station_record(station):
         "region": station.get("state") or "",
         "language": station.get("language") or "",
         "tags": station.get("tags") or "",
-        "stream_url": sources[0]["url"],
+        "stream_url": direct,
         "latitude": latitude,
         "longitude": longitude,
         "votes": station.get("votes") or 0,

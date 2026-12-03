@@ -18,6 +18,7 @@ from .catalog import catalog_worker
 from .db import migrate_database, sessions
 from .models import Account, AccountSession, Favorite, Listening, Station
 from .now_playing import current_track
+from .streams import proxy_signed_stream, proxy_station_stream
 
 PASSWORD = PasswordHash.recommended()
 DUMMY_PASSWORD = PASSWORD.hash(secrets.token_urlsafe(24))
@@ -234,6 +235,16 @@ def station_details(station_id: UUID):
     if not station:
         raise HTTPException(404, "Station unavailable.")
     return station
+
+
+@app.get("/api/stations/{station_id}/stream/{index}")
+async def station_stream(station_id: UUID, index: int, request: Request):
+    return await proxy_station_stream(station_id, index, request)
+
+
+@app.get("/api/stream/{token}")
+async def stream_child(token: str, request: Request):
+    return await proxy_signed_stream(token, request)
 
 
 @app.get("/api/stations/{station_id}/now-playing")

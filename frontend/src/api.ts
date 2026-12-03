@@ -1,4 +1,4 @@
-export type StreamSource = { url: string; hls: boolean }
+export type StreamSource = { url: string; hls: boolean; proxy?: boolean }
 
 export interface Station {
   id: string

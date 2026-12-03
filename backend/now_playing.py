@@ -11,7 +11,7 @@ REFRESH_SECONDS = 20
 def metadata_source(stream_url):
     stream = urlsplit(stream_url)
     host = stream.hostname or ""
-    path = stream.path
+    path = re.sub(r"\.(?:pls|m3u|asx|xspf)$", "", stream.path, flags=re.IGNORECASE)
 
     if host == "stream.laut.fm" or host.endswith(".stream.laut.fm"):
         if match := re.fullmatch(r"/([a-z0-9_-]+)", path, re.IGNORECASE):
