@@ -10,9 +10,13 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, EmailStr, StringConstraints
 from psycopg.errors import UniqueViolation
 from pwdlib import PasswordHash
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 
 from .catalog import catalog_worker
-from .db import create_tables, database
+from .db import migrate_database, sessions
+from .models import Account, AccountSession, Favorite, Listening, Station
 from .now_playing import current_track
 
 PASSWORD = PasswordHash.recommended()
@@ -27,7 +31,7 @@ SESSION_SECONDS = 30 * 24 * 60 * 60
 
 @asynccontextmanager
 async def lifespan(_app):
-    await asyncio.to_thread(create_tables)
+    await asyncio.to_thread(migrate_database)
     refresh = asyncio.create_task(catalog_worker()) if os.getenv("PAN_CATALOG_SYNC", "true") == "true" else None
     try:
         yield
@@ -67,20 +71,23 @@ def auth_token(request):
     return request.cookies.get(AUTH_COOKIE) or request.cookies.get(LEGACY_AUTH_COOKIE)
 
 
-def current_user(connection, request):
+def public_user(account):
+    return {"id": account.id, "email": account.email, "display_name": account.display_name}
+
+
+def current_user(db, request):
     token = auth_token(request)
     if token:
-        return connection.execute(
-            """SELECT account.id, email, display_name FROM account_session
-               JOIN account ON account.id = account_session.account_id
-               WHERE token_hash = %s AND expires_at > now()""",
-            (token_hash(token),),
-        ).fetchone()
+        return db.scalar(
+            select(Account)
+            .join(AccountSession)
+            .where(AccountSession.token_hash == token_hash(token), AccountSession.expires_at > func.now())
+        )
     return None
 
 
-def require_user(connection, request):
-    if user := current_user(connection, request):
+def require_user(db, request):
+    if user := current_user(db, request):
         return user
     raise HTTPException(401, "Sign in to manage saved stations.")
 
@@ -92,34 +99,35 @@ def guest_listener(request):
     return None
 
 
-def listener_id(connection, request):
-    if user := current_user(connection, request):
-        return f"user:{user['id']}"
+def listener_id(db, request):
+    if user := current_user(db, request):
+        return f"user:{user.id}"
     if guest := guest_listener(request):
         return guest
     raise HTTPException(409, "Open the app to start a listening session.")
 
 
-def create_session(connection, request, response, user):
+def create_session(db, request, response, user):
     old_token = auth_token(request)
     if old_token:
-        connection.execute("DELETE FROM account_session WHERE token_hash = %s", (token_hash(old_token),))
-    connection.execute("DELETE FROM account_session WHERE expires_at <= now()")
+        db.execute(delete(AccountSession).where(AccountSession.token_hash == token_hash(old_token)))
+    db.execute(delete(AccountSession).where(AccountSession.expires_at <= func.now()))
     if guest := guest_listener(request):
-        connection.execute("DELETE FROM listening WHERE listener = %s", (guest,))
+        db.execute(delete(Listening).where(Listening.listener == guest))
     token = secrets.token_urlsafe(32)
-    connection.execute(
-        "INSERT INTO account_session VALUES (%s, %s, now() + interval '30 days')",
-        (token_hash(token), user["id"]),
-    )
+    db.add(AccountSession(
+        token_hash=token_hash(token),
+        account_id=user.id,
+        expires_at=func.now() + text("interval '30 days'"),
+    ))
     set_cookie(response, AUTH_COOKIE, token)
     response.delete_cookie(LEGACY_AUTH_COOKIE)
 
 
 @app.get("/api/health")
 def health():
-    with database() as connection:
-        connection.execute("SELECT 1")
+    with sessions.begin() as db:
+        db.execute(select(1))
     return {"status": "ok"}
 
 
@@ -130,54 +138,62 @@ def session(request: Request, response: Response):
         guest = request.cookies.get(LEGACY_GUEST_COOKIE) or secrets.token_urlsafe(32)
         set_cookie(response, GUEST_COOKIE, guest)
         response.delete_cookie(LEGACY_GUEST_COOKIE)
-    with database() as connection:
-        user = current_user(connection, request)
+    with sessions.begin() as db:
+        user = current_user(db, request)
     if not request.cookies.get(AUTH_COOKIE) and (legacy_token := request.cookies.get(LEGACY_AUTH_COOKIE)):
         if user:
             set_cookie(response, AUTH_COOKIE, legacy_token)
         response.delete_cookie(LEGACY_AUTH_COOKIE)
-    return {"user": user}
+    return {"user": public_user(user) if user else None}
 
 
 @app.post("/api/register", status_code=201)
 def register(form: Registration, request: Request, response: Response):
-    password_hash = PASSWORD.hash(form.password)
-    user = {"id": uuid4(), "email": form.email.lower(), "display_name": form.display_name}
+    user = Account(
+        id=uuid4(),
+        email=form.email.lower(),
+        display_name=form.display_name,
+        password_hash=PASSWORD.hash(form.password),
+    )
     try:
-        with database() as connection:
-            connection.execute(
-                "INSERT INTO account (id, email, display_name, password_hash) VALUES (%s, %s, %s, %s)",
-                (user["id"], user["email"], user["display_name"], password_hash),
-            )
-            create_session(connection, request, response, user)
-    except UniqueViolation:
+        with sessions.begin() as db:
+            db.add(user)
+            db.flush()
+            create_session(db, request, response, user)
+    except IntegrityError as error:
+        if not isinstance(error.orig, UniqueViolation):
+            raise
         raise HTTPException(409, "An account already exists for this email.") from None
-    return {"user": user}
+    return {"user": public_user(user)}
 
 
 @app.post("/api/login")
 def login(form: Credentials, request: Request, response: Response):
-    with database() as connection:
-        user = connection.execute(
-            "SELECT id, email, display_name, password_hash FROM account WHERE email = %s",
-            (form.email.lower(),),
-        ).fetchone()
-        password_hash = user.pop("password_hash") if user else DUMMY_PASSWORD
+    with sessions.begin() as db:
+        user = db.scalar(select(Account).where(Account.email == form.email.lower()))
+        password_hash = user.password_hash if user else DUMMY_PASSWORD
         if not PASSWORD.verify(form.password, password_hash) or not user:
             raise HTTPException(401, "Email or password is incorrect.")
-        create_session(connection, request, response, user)
-    return {"user": user}
+        create_session(db, request, response, user)
+    return {"user": public_user(user)}
 
 
 @app.post("/api/logout", status_code=204)
 def logout(request: Request, response: Response):
     if token := auth_token(request):
-        with database() as connection:
-            if user := current_user(connection, request):
-                connection.execute("DELETE FROM listening WHERE listener = %s", (f"user:{user['id']}",))
-            connection.execute("DELETE FROM account_session WHERE token_hash = %s", (token_hash(token),))
+        with sessions.begin() as db:
+            if user := current_user(db, request):
+                db.execute(delete(Listening).where(Listening.listener == f"user:{user.id}"))
+            db.execute(delete(AccountSession).where(AccountSession.token_hash == token_hash(token)))
     response.delete_cookie(AUTH_COOKIE, secure=SECURE_COOKIES, httponly=True, samesite="lax")
     response.delete_cookie(LEGACY_AUTH_COOKIE)
+
+
+def station_search(search):
+    if not search:
+        return Station.catalog_available
+    fields = func.concat_ws(" ", Station.name, Station.country, Station.region, Station.language, Station.tags)
+    return Station.catalog_available & (func.strpos(func.lower(fields), search) > 0)
 
 
 @app.get("/api/stations")
@@ -188,34 +204,33 @@ def stations(
     limit: int = Query(30, ge=1, le=60),
 ):
     search = q.strip().lower()
-    with database() as connection:
-        matches = connection.execute(
-            """SELECT * FROM station
-               WHERE (%s = '' OR country_code = %s)
-                 AND strpos(lower(concat_ws(' ', name, country, region, language, tags)), %s) > 0
-               ORDER BY (lower(name) = %s) DESC, votes DESC, id
-               LIMIT %s OFFSET %s""",
-            (country, country.upper(), search, search, limit + 1, offset),
-        ).fetchall()
-    return {"stations": matches[:limit], "has_more": len(matches) > limit}
+    query = select(Station).where(station_search(search))
+    if country:
+        query = query.where(Station.country_code == country.upper())
+    with sessions.begin() as db:
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
+        matches = db.scalars(
+            query.order_by((func.lower(Station.name) == search).desc(), Station.votes.desc(), Station.id)
+            .limit(limit + 1).offset(offset)
+        ).all()
+    return {"stations": matches[:limit], "has_more": len(matches) > limit, "total": total}
 
 
 @app.get("/api/stations/map")
 def map_stations(q: str = Query("", max_length=120)):
-    with database() as connection:
-        points = connection.execute(
-            """SELECT id, name, latitude, longitude FROM station
-               WHERE latitude IS NOT NULL AND longitude IS NOT NULL
-                 AND strpos(lower(concat_ws(' ', name, country, region, language, tags)), %s) > 0""",
-            (q.strip().lower(),),
-        ).fetchall()
-    return points
+    query = select(Station.id, Station.name, Station.latitude, Station.longitude).where(
+        Station.latitude.is_not(None),
+        Station.longitude.is_not(None),
+        station_search(q.strip().lower()),
+    )
+    with sessions.begin() as db:
+        return [dict(point) for point in db.execute(query).mappings()]
 
 
 @app.get("/api/stations/{station_id}")
 def station_details(station_id: UUID):
-    with database() as connection:
-        station = connection.execute("SELECT * FROM station WHERE id = %s", (station_id,)).fetchone()
+    with sessions.begin() as db:
+        station = db.get(Station, station_id)
     if not station:
         raise HTTPException(404, "Station unavailable.")
     return station
@@ -223,69 +238,65 @@ def station_details(station_id: UUID):
 
 @app.get("/api/stations/{station_id}/now-playing")
 def now_playing(station_id: UUID, response: Response):
-    with database() as connection:
-        station = connection.execute("SELECT stream_url FROM station WHERE id = %s", (station_id,)).fetchone()
-    if not station:
+    with sessions.begin() as db:
+        stream_url = db.scalar(select(Station.stream_url).where(Station.id == station_id))
+    if stream_url is None:
         raise HTTPException(404, "Station unavailable.")
     response.headers["Cache-Control"] = "no-store"
-    return current_track(station["stream_url"])
+    return current_track(stream_url)
 
 
 @app.get("/api/favorites")
 def favorites(request: Request):
-    with database() as connection:
-        user = require_user(connection, request)
-        return connection.execute(
-            """SELECT station.* FROM favorite JOIN station ON station.id = favorite.station_id
-               WHERE account_id = %s ORDER BY saved_at DESC""", (user["id"],)
-        ).fetchall()
+    with sessions.begin() as db:
+        user = require_user(db, request)
+        return db.scalars(
+            select(Station).join(Favorite).where(Favorite.account_id == user.id).order_by(Favorite.saved_at.desc())
+        ).all()
 
 
 @app.put("/api/favorites/{station_id}", status_code=204)
 def save_station(station_id: UUID, request: Request):
-    with database() as connection:
-        user = require_user(connection, request)
-        if not connection.execute("SELECT 1 FROM station WHERE id = %s", (station_id,)).fetchone():
+    with sessions.begin() as db:
+        user = require_user(db, request)
+        if db.scalar(select(Station.id).where(Station.id == station_id)) is None:
             raise HTTPException(404, "Station unavailable.")
-        connection.execute(
-            "INSERT INTO favorite (account_id, station_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-            (user["id"], station_id),
-        )
+        db.execute(insert(Favorite).values(account_id=user.id, station_id=station_id).on_conflict_do_nothing())
 
 
 @app.delete("/api/favorites/{station_id}", status_code=204)
 def remove_station(station_id: UUID, request: Request):
-    with database() as connection:
-        user = require_user(connection, request)
-        connection.execute("DELETE FROM favorite WHERE account_id = %s AND station_id = %s", (user["id"], station_id))
+    with sessions.begin() as db:
+        user = require_user(db, request)
+        db.execute(delete(Favorite).where(Favorite.account_id == user.id, Favorite.station_id == station_id))
 
 
 @app.post("/api/listening", status_code=204)
 def heartbeat(playback: Playback, request: Request):
-    with database() as connection:
-        listener = listener_id(connection, request)
-        if not connection.execute("SELECT 1 FROM station WHERE id = %s", (playback.station_id,)).fetchone():
+    with sessions.begin() as db:
+        listener = listener_id(db, request)
+        if db.scalar(select(Station.id).where(Station.id == playback.station_id)) is None:
             raise HTTPException(404, "Station unavailable.")
-        connection.execute(
-            """INSERT INTO listening (listener, playback_id, station_id) VALUES (%s, %s, %s)
-               ON CONFLICT (listener, playback_id) DO UPDATE SET last_seen = now()""",
-            (listener, playback.playback_id, playback.station_id),
+        db.execute(
+            insert(Listening)
+            .values(listener=listener, playback_id=playback.playback_id, station_id=playback.station_id)
+            .on_conflict_do_update(index_elements=[Listening.listener, Listening.playback_id], set_={"last_seen": func.now()})
         )
 
 
 @app.delete("/api/listening/{playback_id}", status_code=204)
 def stop_listening(playback_id: UUID, request: Request):
-    with database() as connection:
-        listener = listener_id(connection, request)
-        connection.execute("DELETE FROM listening WHERE listener = %s AND playback_id = %s", (listener, playback_id))
+    with sessions.begin() as db:
+        listener = listener_id(db, request)
+        db.execute(delete(Listening).where(Listening.listener == listener, Listening.playback_id == playback_id))
 
 
 @app.get("/api/leaderboard")
 def leaderboard():
-    with database() as connection:
-        connection.execute("DELETE FROM listening WHERE last_seen < now() - interval '5 minutes'")
-        return connection.execute(
-            """WITH active AS (
+    with sessions.begin() as db:
+        db.execute(delete(Listening).where(Listening.last_seen < func.now() - text("interval '5 minutes'")))
+        ranking = db.execute(
+            text("""WITH active AS (
                    SELECT DISTINCT ON (listener) listener, station_id
                    FROM listening WHERE last_seen > now() - interval '45 seconds'
                    ORDER BY listener, started_at DESC, playback_id
@@ -293,5 +304,6 @@ def leaderboard():
                    SELECT station_id, count(*) AS listeners FROM active GROUP BY station_id
                )
                SELECT station.*, counts.listeners FROM counts JOIN station ON station.id = counts.station_id
-               ORDER BY counts.listeners DESC, station.name, station.id LIMIT 20"""
-        ).fetchall()
+               ORDER BY counts.listeners DESC, station.name, station.id LIMIT 20""")
+        ).mappings()
+        return [dict(station) for station in ranking]

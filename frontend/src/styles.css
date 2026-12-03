@@ -107,9 +107,7 @@ h1, h2, h3, p { margin: 0; }
 .explorer { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 30%); gap: 17px; min-height: 450px; height: clamp(450px, 59vh, 720px); }
 .map-panel, .side-panel { position: relative; overflow: hidden; min-width: 0; border: 1px solid var(--edge); border-radius: 3px; }
 .map-panel {
-  background:
-    repeating-radial-gradient(circle at 50% 50%, transparent 0 24px, #9aa4ff14 25px 26px),
-    radial-gradient(ellipse at 50% 50%, #22223b, #12121e 76%);
+  background: radial-gradient(ellipse at 50% 50%, #1d203c, #10101a 74%);
 }
 .map-container { position: absolute; inset: 0; }
 .map-container.maplibregl-map { font-family: var(--font); }
@@ -118,7 +116,7 @@ h1, h2, h3, p { margin: 0; }
   inset: 0;
   pointer-events: none;
   content: '';
-  background: repeating-linear-gradient(0deg, transparent 0 4px, #c6ceff0a 5px 6px);
+  background: repeating-linear-gradient(0deg, transparent 0 4px, #c6ceff02 5px 6px);
 }
 .map-container .maplibregl-canvas:focus-visible { outline-offset: -3px; }
 .map-container .maplibregl-ctrl-attrib { background: #222232; color: #d3d3e4; }

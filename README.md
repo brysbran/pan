@@ -35,7 +35,7 @@ npm run dev
 
 Open http://localhost:5173. FastAPI serves its API docs at http://127.0.0.1:8000/docs.
 
-For an existing PostgreSQL instance, create a database and set `DATABASE_URL` before starting FastAPI. The API creates the initial schema at startup. The Compose database persists accounts and saved stations in the `pan_data` volume.
+For an existing PostgreSQL instance, create a database if needed and set `DATABASE_URL` before starting FastAPI. The API applies Alembic migrations at startup. The initial migration also adopts databases created by earlier versions of Pan and preserves their existing rows. To run migrations separately from the API, run `python -m alembic -c backend/alembic.ini upgrade head` from the project directory.
 
 Radio Browser imports in the background and refreshes every six hours. The first import can take a few moments. The initial catalog uses recently checked HTTPS MP3 and AAC streams. Stations with missing coordinates remain searchable. The map uses Natural Earth geography. Country and capital labels appear first, followed by state and province boundaries and more city names as you zoom in.
 

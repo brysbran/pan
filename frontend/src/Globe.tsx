@@ -11,7 +11,7 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 import { Minus, Plus, RotateCcw } from 'lucide-react'
 import type { Point, Station } from './api'
 
-const countries = atlas as unknown as Topology<{ countries: GeometryCollection }>
+const countries = atlas as unknown as Topology<{ countries: GeometryCollection; land: GeometryCollection }>
 const graticule: FeatureCollection<LineString> = { type: 'FeatureCollection', features: [] }
 for (let latitude = -60; latitude <= 60; latitude += 30) {
   graticule.features.push({
@@ -58,8 +58,11 @@ function mapLabel(
     },
     paint: {
       'text-color': kind === 'country' ? '#fffdf7' : city ? '#eeeff8' : '#d5d7e8',
-      'text-halo-color': '#171721',
-      'text-halo-width': 1.4,
+      'text-opacity': kind === 'country' && tier === 0
+        ? ['interpolate', ['linear'], ['zoom'], startZoom, 0.67, 3.5, 1]
+        : 1,
+      'text-halo-color': '#141425',
+      'text-halo-width': 1,
     },
   }
 }
@@ -67,9 +70,16 @@ function mapLabel(
 const style: StyleSpecification = {
   version: 8,
   projection: { type: 'globe' },
-  sky: { 'sky-color': '#151522', 'horizon-color': '#25253a', 'sky-horizon-blend': 0.3, 'atmosphere-blend': 0 },
+  sky: {
+    'sky-color': '#10101a',
+    'horizon-color': '#333965',
+    'sky-horizon-blend': 0.25,
+    'horizon-fog-blend': 0.1,
+    'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 1, 0.28, 3.5, 0],
+  },
   sources: {
     countries: { type: 'geojson', data: feature(countries, countries.objects.countries), attribution: 'Natural Earth' },
+    coastlines: { type: 'geojson', data: feature(countries, countries.objects.land) },
     graticule: { type: 'geojson', data: graticule },
     'place-labels': { type: 'geojson', data: placeLabelsUrl },
     'region-boundaries': { type: 'geojson', data: regionBoundariesUrl, maxzoom: 9 },
@@ -77,10 +87,17 @@ const style: StyleSpecification = {
     selected: { type: 'geojson', data: empty },
   },
   layers: [
-    { id: 'ocean', type: 'background', paint: { 'background-color': '#191922' } },
-    { id: 'grid', type: 'line', source: 'graticule', paint: { 'line-color': '#9f9eb5', 'line-opacity': 0.37, 'line-width': 0.75 } },
-    { id: 'land', type: 'fill', source: 'countries', paint: { 'fill-color': '#484852', 'fill-opacity': 0.92 } },
-    { id: 'borders', type: 'line', source: 'countries', paint: { 'line-color': '#a4a3b2', 'line-width': 0.65, 'line-opacity': 0.8 } },
+    { id: 'ocean', type: 'background', paint: { 'background-color': '#141425' } },
+    { id: 'grid', type: 'line', source: 'graticule', paint: { 'line-color': '#949cd3', 'line-opacity': 0.16, 'line-width': 0.6 } },
+    { id: 'land', type: 'fill', source: 'countries', paint: { 'fill-color': '#353853' } },
+    {
+      id: 'borders', type: 'line', source: 'countries',
+      paint: {
+        'line-color': '#8188b0',
+        'line-width': 0.6,
+        'line-opacity': ['interpolate', ['linear'], ['zoom'], startZoom, 0.28, 4.5, 0.66],
+      },
+    },
     {
       id: 'internal-boundaries', type: 'line', source: 'region-boundaries', minzoom: 4,
       paint: {
@@ -90,16 +107,26 @@ const style: StyleSpecification = {
       },
     },
     {
+      id: 'coastlines', type: 'line', source: 'coastlines',
+      paint: { 'line-color': '#7885bf', 'line-opacity': 0.55, 'line-width': 0.72 },
+    },
+    {
       id: 'clusters', type: 'circle', source: 'stations', filter: ['has', 'point_count'],
       paint: {
-        'circle-radius': ['step', ['get', 'point_count'], 4.5, 15, 6.5, 75, 8, 300, 10],
-        'circle-color': '#6572ff', 'circle-opacity': 0.9, 'circle-stroke-width': 4, 'circle-stroke-color': '#929dff',
-        'circle-stroke-opacity': 0.24,
+        'circle-radius': ['step', ['get', 'point_count'], 2.5, 15, 4.25, 75, 6, 300, 7.5],
+        'circle-color': '#8794ff', 'circle-opacity': 0.9, 'circle-stroke-width': 6, 'circle-stroke-color': '#a2adff',
+        'circle-stroke-opacity': 0.13,
       },
     },
     {
       id: 'station-points', type: 'circle', source: 'stations', filter: ['!', ['has', 'point_count']],
-      paint: { 'circle-color': '#acb5ff', 'circle-radius': 3.6, 'circle-stroke-width': 2, 'circle-stroke-color': '#535dca' },
+      paint: {
+        'circle-color': '#c4ccff',
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], startZoom, 2, 4, 3.6],
+        'circle-stroke-width': 2,
+        'circle-stroke-color': '#6673ff',
+        'circle-stroke-opacity': 0.5,
+      },
     },
     mapLabel('country', 0, 1.35, 12, 5.7),
     mapLabel('country', 1, 2.45, 12, 6.1),
@@ -160,6 +187,7 @@ export function Globe({ points, station, onSelect }: {
         const atlas: typeof countries = await response.json()
         if (!details.signal.aborted) {
           instance.getSource<GeoJSONSource>('countries')?.setData(feature(atlas, atlas.objects.countries))
+          instance.getSource<GeoJSONSource>('coastlines')?.setData(feature(atlas, atlas.objects.land))
         }
       } catch {
         detailedGeographyRequested = false

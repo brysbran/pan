@@ -1,9 +1,11 @@
 import os
-from contextlib import contextmanager
 from pathlib import Path
 
-import psycopg
-from psycopg.rows import dict_row
+from alembic import command
+from alembic.config import Config
+from psycopg.conninfo import conninfo_to_dict
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -11,12 +13,14 @@ DATABASE_URL = os.getenv(
 )
 
 
-@contextmanager
-def database():
-    with psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=5) as connection:
-        yield connection
+engine = create_engine(
+    "postgresql+psycopg://",
+    connect_args=conninfo_to_dict(DATABASE_URL, connect_timeout=5),
+    pool_pre_ping=True,
+)
+sessions = sessionmaker(engine, expire_on_commit=False)
 
 
-def create_tables():
-    with database() as connection:
-        connection.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+def migrate_database():
+    config = Config(str(Path(__file__).with_name("alembic.ini")))
+    command.upgrade(config, "head")
