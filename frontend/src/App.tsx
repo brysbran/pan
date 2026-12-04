@@ -9,9 +9,34 @@ import { trackName, useNowPlaying } from './useNowPlaying'
 const pageSize = 30
 const number = new Intl.NumberFormat()
 const colorClasses = ['peach', 'lavender', 'sage', 'blue']
+const presets = [
+  { id: '', label: 'All stations' },
+  { id: 'college', label: 'College stations' },
+  { id: 'community', label: 'Community radio' },
+  { id: 'news-talk', label: 'News & talk' },
+  { id: 'jazz', label: 'Jazz' },
+  { id: 'classical', label: 'Classical' },
+  { id: 'rock', label: 'Rock' },
+  { id: 'pop', label: 'Pop' },
+] as const
+type Preset = typeof presets[number]
+
+function stationParams(searchTerm: string, preset: Preset) {
+  const params = new URLSearchParams({ q: searchTerm, limit: String(pageSize) })
+  if (preset.id) params.set('preset', preset.id)
+  return params
+}
 
 function stationColor(id: string) {
   return colorClasses[id.charCodeAt(0) % colorClasses.length]
+}
+
+function StationArtwork({ className, size, playing }: { className: string; size: number; playing: boolean }) {
+  return <span className={className} aria-hidden="true">
+    {playing ? <span className="playback-indicator">
+      <i /><i /><i />
+    </span> : <AudioLines size={size} />}
+  </span>
 }
 
 export function App() {
@@ -21,12 +46,12 @@ export function App() {
   const [saving, setSaving] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
+  const [preset, setPreset] = useState<Preset>(presets[0])
   const [selected, setSelected] = useState<Station | null>(null)
   const [area, setArea] = useState<Station[] | null>(null)
   const [stations, setStations] = useState<Station[]>([])
   const [points, setPoints] = useState<Point[]>([])
   const [stationTotal, setStationTotal] = useState<number | null>(null)
-  const [coverage, setCoverage] = useState<number | null>(null)
   const [hasMore, setHasMore] = useState(false)
   const [catalogStatus, setCatalogStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [board, setBoard] = useState<RankedStation[]>([])
@@ -39,6 +64,7 @@ export function App() {
   const [notice, setNotice] = useState('')
   const [loadingMore, setLoadingMore] = useState(false)
   const [catalogRetry, setCatalogRetry] = useState(0)
+  const catalogRequest = useRef<AbortController | null>(null)
   const boardVersion = useRef(0)
   const selectionVersion = useRef(0)
   const dialog = useRef<HTMLDialogElement>(null)
@@ -58,6 +84,7 @@ export function App() {
   }, [])
 
   const player = usePlayback(sessionReady ? user?.id ?? 'guest' : null, updateBoard)
+  const playingStationId = player.status === 'playing' ? player.station?.id : undefined
   const playerTrack = useNowPlaying(player.station?.id)
   const otherTrack = useNowPlaying(selected?.id === player.station?.id ? undefined : selected?.id)
   const selectedTrack = selected?.id === player.station?.id ? playerTrack : otherTrack
@@ -86,12 +113,15 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController()
-    const params = new URLSearchParams({ q: searchTerm, limit: String(pageSize) })
+    catalogRequest.current = controller
+    const params = stationParams(searchTerm, preset)
     let timer: number | undefined
     setCatalogStatus('loading')
     setStations([])
+    setPoints([])
     setHasMore(false)
     setStationTotal(null)
+    setLoadingMore(false)
     async function load() {
       try {
         const options = { signal: controller.signal }
@@ -104,8 +134,7 @@ export function App() {
         setHasMore(result.has_more)
         setPoints(markers)
         if (typeof result.total === 'number') setStationTotal(result.total)
-        if (!searchTerm) setCoverage(markers.length)
-        if (searchTerm || result.stations.length > 0) setCatalogStatus('ready')
+        if (searchTerm || preset.id || result.stations.length > 0) setCatalogStatus('ready')
         else timer = window.setTimeout(load, 3000)
       } catch {
         if (!controller.signal.aborted) setCatalogStatus('error')
@@ -116,7 +145,7 @@ export function App() {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [searchTerm, catalogRetry])
+  }, [searchTerm, preset, catalogRetry])
 
   useEffect(() => {
     setSaved([])
@@ -134,20 +163,21 @@ export function App() {
   }, [profileOpen])
 
   async function loadMore() {
-    if (loadingMore) return
-    const term = searchTerm
+    const signal = catalogRequest.current?.signal
+    if (loadingMore || !signal || signal.aborted) return
     setLoadingMore(true)
     try {
-      const params = new URLSearchParams({ q: term, offset: String(stations.length), limit: String(pageSize) })
-      const result = await api<StationPage>('/stations?' + params)
-      if (searchInput.current?.value.trim() === term) {
+      const params = stationParams(searchTerm, preset)
+      params.set('offset', String(stations.length))
+      const result = await api<StationPage>('/stations?' + params, { signal })
+      if (!signal.aborted && searchInput.current?.value.trim() === searchTerm) {
         setStations(previous => [...previous, ...result.stations])
         setHasMore(result.has_more)
       }
     } catch {
-      setNotice('Could not load more stations.')
+      if (!signal.aborted) setNotice('Could not load more stations.')
     } finally {
-      setLoadingMore(false)
+      if (!signal.aborted) setLoadingMore(false)
     }
   }
 
@@ -231,15 +261,27 @@ export function App() {
   }
 
   function changeQuery(value: string) {
-    selectionVersion.current++
     setQuery(value)
+    resetStationSelection()
+  }
+
+  function changePreset(value: Preset) {
+    if (value === preset) return
+    catalogRequest.current?.abort()
+    setPreset(value)
+    setSearchTerm(query.trim())
+    resetStationSelection()
+  }
+
+  function resetStationSelection() {
+    selectionVersion.current++
     setArea(null)
     setSelected(null)
     setTab('stations')
   }
 
   function stationRow(station: Station, rank?: number, listeners?: number) {
-    const isPlaying = player.station?.id === station.id && player.status === 'playing'
+    const isPlaying = playingStationId === station.id
     return <li className="station-row" key={station.id}>
       {rank !== undefined && <span className="rank">{rank}</span>}
       <button className={'station-info' + (selected?.id === station.id ? ' selected' : '')} onClick={() => selectStation(station)}>
@@ -257,90 +299,144 @@ export function App() {
 
   return <div className="app-shell">
     <header className="topbar">
-      <a className="brand" href="/" aria-label="pan home">
-        <span className="brand-name">pan</span>
-      </a>
-      <div className="top-actions">
-        <a className="header-live" href="#explore" onClick={() => setTab('live')}><span className="signal-dot" /> Top stations</a>
-        <button className="profile-button" onClick={showProfile}><UserRound size={17} /><span>{user ? user.display_name : 'Sign in'}</span></button>
+      <div className="topbar-inner">
+        <a className="brand" href="/" aria-label="pan home">
+          <span className="brand-name">pan</span><span className="brand-mark">®</span>
+        </a>
+        <nav className="top-nav" aria-label="Primary">
+          <a className="top-link" href="#explore" onClick={() => setTab('stations')}>Explore</a>
+          <a className="top-link" href="#explore" onClick={() => setTab('live')}>Top stations</a>
+          <button className="profile-button" onClick={showProfile}><UserRound size={15} /><span>{user ? user.display_name : 'Sign in'}</span></button>
+        </nav>
       </div>
     </header>
 
-    <main className="workspace">
+    <main className="page">
       <section className="hero" aria-labelledby="hero-title">
-        <img className="hero-art" src={panArtwork} width="1536" height="1024" fetchPriority="high" alt="Polished silver sculpture of Pan playing reed pipes" />
-        <div className="hero-copy">
-          <h1 id="hero-title">The world<br />is on air<span>.</span></h1>
-          <p>Spin the globe and follow the music across borders.</p>
-          <a className="hero-action" href="#explore"><Compass size={18} /> Start exploring</a>
+        <div className="hero-inner">
+          <div className="hero-copy">
+            <p className="eyebrow eyebrow-light"><span className="signal-dot" /> Live radio, worldwide</p>
+            <h1 id="hero-title">The world<br />is on air<span className="hero-dot">.</span></h1>
+            <p className="hero-lede">Spin the globe and follow the music across borders.</p>
+            <div className="hero-actions">
+              <a className="button button-light" href="#explore"><Compass size={16} /> Start exploring</a>
+              <a className="button button-ghost" href="#explore" onClick={() => setTab('live')}><Signal size={16} /> Top stations</a>
+            </div>
+            <dl className="hero-console" aria-label="Live radio stats">
+              <div>
+                <dt>Mapped stations</dt>
+                <dd>{catalogStatus === 'ready' ? number.format(points.length) : '—'}</dd>
+              </div>
+              <div>
+                <dt>Listening now</dt>
+                <dd>{number.format(totalListeners)}</dd>
+              </div>
+              <div>
+                <dt>Status</dt>
+                <dd className="on-air"><span className="signal-dot" /> On air</dd>
+              </div>
+            </dl>
+          </div>
+          <figure className="hero-art-frame">
+            <img className="hero-art" src={panArtwork} width="1536" height="1024" fetchPriority="high" alt="Polished silver sculpture of Pan playing reed pipes" />
+          </figure>
         </div>
       </section>
 
-      <section className="tuning-toolbar" id="explore" aria-labelledby="explore-title" tabIndex={-1}>
-        <h2 id="explore-title">Explore the globe</h2>
-        <label className="search">
-          <Search size={20} />
-          <input type="search" ref={searchInput} value={query} maxLength={120} placeholder="Search station, country, or genre" aria-label="Search station, country, language, or genre" onChange={event => changeQuery(event.target.value)} />
-          {query && <button aria-label="Clear search" onClick={() => { changeQuery(''); searchInput.current?.focus() }}><X size={16} /></button>}
-        </label>
-      </section>
-
-      <div className="explorer">
-        <section className="map-panel" aria-label="Explore the globe">
-          <Globe points={points} station={selected} onSelect={selectMap} />
-          <div className="map-label"><Compass size={15} /> <span>{coverage === null ? 'Globe view' : number.format(coverage) + ' mapped stations'}</span></div>
-          <div className="map-hint"><span /> Radio stations</div>
+      <div className="workspace">
+        <section className="tuning-toolbar" id="explore" aria-labelledby="explore-title" tabIndex={-1}>
+          <div className="section-intro">
+            <p className="eyebrow"><span className="eyebrow-index">01</span> / Explore the directory</p>
+            <h2 id="explore-title">Explore the globe<span className="sup">®</span></h2>
+          </div>
+          <label className="search">
+            <Search size={20} />
+            <input type="search" ref={searchInput} value={query} maxLength={120} placeholder="Search station, country, or genre" aria-label="Search station, country, language, or genre" onChange={event => changeQuery(event.target.value)} />
+            {query && <button aria-label="Clear search" onClick={() => { changeQuery(''); searchInput.current?.focus() }}><X size={16} /></button>}
+          </label>
+          <div className="station-presets" role="group" aria-label="Station filters">
+            {presets.map(option => <button key={option.id} type="button" aria-pressed={preset === option} onClick={() => changePreset(option)}>
+              {option.label}
+            </button>)}
+          </div>
         </section>
 
-        <aside className="side-panel" aria-label="Station directory and rankings">
-          <div className="panel-tabs">
-            <button className={tab === 'stations' ? 'active' : ''} aria-pressed={tab === 'stations'} onClick={() => setTab('stations')}><Compass size={16} /> Stations</button>
-            <button className={tab === 'live' ? 'active' : ''} aria-pressed={tab === 'live'} onClick={() => setTab('live')}><Signal size={16} /> Top stations</button>
-          </div>
+        <div className="explorer">
+          <section className="map-panel" aria-label="Explore the globe">
+            <Globe points={points} station={selected} onSelect={selectMap} />
+            <div className="map-label"><Compass size={15} /> <span>{catalogStatus === 'ready' ? number.format(points.length) + ' mapped stations' : 'Globe view'}</span></div>
+            <div className="map-hint"><span /> Radio stations</div>
+          </section>
 
-          <div className="panel-content">
-            {tab === 'stations' ? <>
-              <div className="panel-heading">
-                <h2>{area ? 'Stations here' : searchTerm ? 'Search results' : 'Discover stations'}</h2>
-                {area && <button className="text-button" onClick={() => setArea(null)}>Show all</button>}
-              </div>
-              {!area && stationTotal !== null && catalogStatus === 'ready' && stationTotal > 0 &&
-                <p className="panel-description">{number.format(stationTotal)} {stationTotal === 1 ? 'station' : 'stations'}</p>}
-              {selected && <div className="selection-card">
-                <span className={'station-art ' + stationColor(selected.id)}><AudioLines size={22} /></span>
-                <div className="selection-copy"><strong>{selected.name}</strong><small><MapPin size={12} /> {location(selected)}</small>
-                  {selected.tags && <span>{selected.tags.split(',').slice(0, 2).join(' · ')}</span>}
-                  {selectedTrack && <span className="track-line">On air · {trackName(selectedTrack)}</span>}
-                  {selectedTrack?.album && <span>Album: {selectedTrack.album}</span>}
-                  {selectedTrack === null && <span>Track info unavailable</span>}
+          <aside className="side-panel" aria-label="Station directory and rankings">
+            <div className="panel-tabs">
+              <button className={tab === 'stations' ? 'active' : ''} aria-pressed={tab === 'stations'} onClick={() => setTab('stations')}><Compass size={16} /> Stations</button>
+              <button className={tab === 'live' ? 'active' : ''} aria-pressed={tab === 'live'} onClick={() => setTab('live')}><Signal size={16} /> Top stations</button>
+            </div>
+
+            <div className="panel-content">
+              {tab === 'stations' ? <>
+                <div className="panel-heading">
+                  <h2>{area ? 'Stations here' : searchTerm ? 'Search results' : preset.id ? preset.label : 'Discover stations'}</h2>
+                  {area && <button className="text-button" onClick={() => setArea(null)}>Back to results</button>}
                 </div>
-                <button className="icon-button" aria-label={saved.some(item => item.id === selected.id) ? 'Remove saved station' : 'Save station'} disabled={saving !== null}
-                  onClick={() => void toggleFavorite(selected)}><Bookmark size={18} fill={saved.some(item => item.id === selected.id) ? 'currentColor' : 'none'} /></button>
-                <button className="icon-button" aria-label="Close station details" onClick={() => { selectionVersion.current++; setSelected(null) }}><X size={16} /></button>
-              </div>}
-              {catalogStatus === 'error' && <div className="empty-state"><p>Could not load the station directory.</p><button className="text-button" onClick={() => setCatalogRetry(value => value + 1)}>Try again</button></div>}
-              {catalogStatus === 'loading' && list.length === 0 && <p className="empty-state" role="status">Loading stations…</p>}
-              {catalogStatus === 'ready' && list.length === 0 && <p className="empty-state">No stations found. Try a different search.</p>}
-              <ul className="station-list">{list.map(station => stationRow(station))}</ul>
-              {!area && hasMore && <button className="more-button" disabled={loadingMore} onClick={loadMore}>{loadingMore ? 'Loading…' : 'Load more stations'} <ChevronDown size={16} /></button>}
-            </> : <>
-              <div className="panel-heading"><h2>Top stations</h2><span className="live-label"><span className="signal-dot" /> Live</span></div>
-              <p className="panel-description">{board.length === 20 ? 'Top 20 stations by active listeners' : number.format(totalListeners) + ' active ' + (totalListeners === 1 ? 'listener' : 'listeners')}</p>
-              {boardError && <p className="empty-state">Live counts are temporarily unavailable.</p>}
-              {!boardError && board.length === 0 && <p className="empty-state">No one is listening yet. Tune in to put a station on the board.</p>}
-              <ul className="station-list">{board.map((station, index) => stationRow(station, index + 1, station.listeners))}</ul>
-            </>}
+                {!area && stationTotal !== null && catalogStatus === 'ready' && stationTotal > 0 &&
+                  <p className="panel-description">{number.format(stationTotal)} {stationTotal === 1 ? 'station' : 'stations'}</p>}
+                {selected && <div className="selection-card">
+                  <StationArtwork className={'station-art ' + stationColor(selected.id)} size={22} playing={playingStationId === selected.id} />
+                  <div className="selection-copy"><strong>{selected.name}</strong><small><MapPin size={12} /> {location(selected)}</small>
+                    {selected.tags && <span>{selected.tags.split(',').slice(0, 2).join(' · ')}</span>}
+                    {selectedTrack && <span className="track-line">On air · {trackName(selectedTrack)}</span>}
+                    {selectedTrack?.album && <span>Album: {selectedTrack.album}</span>}
+                    {selectedTrack === null && <span>Track info unavailable</span>}
+                  </div>
+                  <button className="icon-button" aria-label={saved.some(item => item.id === selected.id) ? 'Remove saved station' : 'Save station'} disabled={saving !== null}
+                    onClick={() => void toggleFavorite(selected)}><Bookmark size={18} fill={saved.some(item => item.id === selected.id) ? 'currentColor' : 'none'} /></button>
+                  <button className="icon-button" aria-label="Close station details" onClick={() => { selectionVersion.current++; setSelected(null) }}><X size={16} /></button>
+                </div>}
+                {catalogStatus === 'error' && <div className="empty-state"><p>Could not load the station directory.</p><button className="text-button" onClick={() => setCatalogRetry(value => value + 1)}>Try again</button></div>}
+                {catalogStatus === 'loading' && list.length === 0 && <p className="empty-state" role="status">Loading stations…</p>}
+                {catalogStatus === 'ready' && list.length === 0 && <p className="empty-state">No stations found. Try a different search or filter.</p>}
+                <ul className="station-list">{list.map(station => stationRow(station))}</ul>
+                {!area && hasMore && <button className="more-button" disabled={loadingMore} onClick={loadMore}>{loadingMore ? 'Loading…' : 'Load more stations'} <ChevronDown size={16} /></button>}
+              </> : <>
+                <div className="panel-heading"><h2>Top stations</h2><span className="live-label"><span className="signal-dot" /> Live</span></div>
+                <p className="panel-description">{board.length === 20 ? 'Top 20 stations by active listeners' : number.format(totalListeners) + ' active ' + (totalListeners === 1 ? 'listener' : 'listeners')}</p>
+                {boardError && <p className="empty-state">Live counts are temporarily unavailable.</p>}
+                {!boardError && board.length === 0 && <p className="empty-state">No one is listening yet. Tune in to put a station on the board.</p>}
+                <ul className="station-list">{board.map((station, index) => stationRow(station, index + 1, station.listeners))}</ul>
+              </>}
+            </div>
+          </aside>
+        </div>
+        {notice && <p className="notice" role="status">{notice}</p>}
+
+        <footer className="site-footer">
+          <div className="footer-inner">
+            <div className="footer-copy">
+              <p className="eyebrow"><span className="eyebrow-index">02</span> / Pan</p>
+              <p className="footer-tagline">The world is on air.</p>
+            </div>
+            <nav className="footer-links" aria-label="Footer">
+              <a href="#explore">Explore</a>
+              <a href="#explore" onClick={() => setTab('live')}>Top stations</a>
+              <button onClick={showProfile}>{user ? 'Your profile' : 'Sign in'}</button>
+            </nav>
           </div>
-        </aside>
+          <p className="footer-legal">
+            <span>© 2026 pan — live radio from every corner.</span>
+            <span>Made for listeners everywhere.</span>
+          </p>
+          <div className="footer-wordmark" aria-hidden="true">pan</div>
+        </footer>
       </div>
-      {notice && <p className="notice" role="status">{notice}</p>}
     </main>
 
     <footer className="player">
       <audio ref={player.audio} preload="none" {...player.events} />
       <div className="player-content">
         <div className="player-station">
-          <span className={'player-art station-art ' + (player.station ? stationColor(player.station.id) : '')}><AudioLines size={23} /></span>
+          <StationArtwork className={'player-art station-art ' + (player.station ? stationColor(player.station.id) : '')} size={23} playing={playingStationId !== undefined} />
           <div className="station-label"><strong>{player.station?.name ?? 'No station playing'}</strong>
             <small aria-live="polite">{player.status === 'error' ? 'Stream unavailable. Try again or choose another station.' :
               player.status === 'loading' ? 'Connecting to stream…' :

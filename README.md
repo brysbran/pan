@@ -39,6 +39,8 @@ For an existing PostgreSQL instance, create a database if needed and set `DATABA
 
 Radio Browser imports in the background on first start, then checks for changed stations once a day. Only new or updated station records are written; a full reconciliation runs weekly to pick up stations that went offline or came back. Stations that leave the directory stay in saved lists. The player tries alternate stream URLs when available. HTTP streams, playlist links, and HLS streams are routed through the API so mixed-content and CORS restrictions do not block playback. Stations with missing coordinates remain searchable. The map uses Natural Earth geography. Country and capital labels appear first, followed by state and province boundaries and more city names as you zoom in.
 
+Starting at zoom level 5, the map loads [Mapterhorn elevation tiles](https://mapterhorn.com/data-access/) to shade mountains and valleys beneath station markers and place labels.
+
 Now playing shows station-provided title and artist in the station details and player, refreshing every 20 seconds. The first providers are laut.fm and SomaFM. Availability depends on each station's feed.
 
 Listeners are counted when browser playback starts. The player sends a heartbeat every 15 seconds. Stale sessions expire from the leaderboard after 45 seconds. Signed-in listeners are counted once per account, and guests once per browser session.
