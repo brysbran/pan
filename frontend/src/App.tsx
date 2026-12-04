@@ -3,6 +3,7 @@ import { AudioLines, Bookmark, ChevronDown, Compass, Headphones, MapPin, Pause, 
 import { api, location, type Account, type Point, type RankedStation, type Station, type StationPage } from './api'
 import { Globe } from './Globe'
 import panArtwork from './assets/pan-cast-silver.webp'
+import { findApproximateLocation, stationCoordinates, type StationSelection } from './stationLocation'
 import { usePlayback } from './usePlayback'
 import { trackName, useNowPlaying } from './useNowPlaying'
 
@@ -47,7 +48,7 @@ export function App() {
   const [query, setQuery] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
   const [preset, setPreset] = useState<Preset>(presets[0])
-  const [selected, setSelected] = useState<Station | null>(null)
+  const [selection, setSelection] = useState<StationSelection | null>(null)
   const [area, setArea] = useState<Station[] | null>(null)
   const [stations, setStations] = useState<Station[]>([])
   const [points, setPoints] = useState<Point[]>([])
@@ -69,6 +70,9 @@ export function App() {
   const selectionVersion = useRef(0)
   const dialog = useRef<HTMLDialogElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
+  const mapPanel = useRef<HTMLElement>(null)
+  const selected = selection?.station
+  const approximateLocation = selection?.approximateLocation
 
   const updateBoard = useCallback(async () => {
     const version = ++boardVersion.current
@@ -181,10 +185,23 @@ export function App() {
     }
   }
 
-  function selectStation(station: Station) {
-    selectionVersion.current++
-    setSelected(station)
+  function selectStation(station: Station, refocus = false) {
+    const version = ++selectionVersion.current
+    setSelection(previous => !refocus && previous?.station === station ? previous : { station })
     setNotice('')
+    return version
+  }
+
+  async function locateStation(station: Station) {
+    const version = selectStation(station, true)
+    if (!stationCoordinates(station)) {
+      const approximateLocation = await findApproximateLocation(station)
+      if (version !== selectionVersion.current) return
+      setSelection({ station, approximateLocation })
+      if (!approximateLocation) return
+    }
+
+    mapPanel.current?.scrollIntoView({ block: 'nearest' })
   }
 
   async function selectMap(ids: string[]) {
@@ -193,7 +210,7 @@ export function App() {
       const matches = await Promise.all(ids.map(id => api<Station>('/stations/' + id)))
       if (version !== selectionVersion.current) return
       setArea(matches.length > 1 ? matches : null)
-      setSelected(matches[0])
+      setSelection({ station: matches[0] })
       setTab('stations')
       setNotice('')
     } catch {
@@ -276,17 +293,21 @@ export function App() {
   function resetStationSelection() {
     selectionVersion.current++
     setArea(null)
-    setSelected(null)
+    setSelection(null)
     setTab('stations')
   }
 
   function stationRow(station: Station, rank?: number, listeners?: number) {
     const isPlaying = playingStationId === station.id
+    const isSelected = selected?.id === station.id
     return <li className="station-row" key={station.id}>
       {rank !== undefined && <span className="rank">{rank}</span>}
-      <button className={'station-info' + (selected?.id === station.id ? ' selected' : '')} onClick={() => selectStation(station)}>
+      <button className={'station-info' + (isSelected ? ' selected' : '')} onClick={() => void locateStation(station)}>
         <span className={'station-art ' + stationColor(station.id)}><AudioLines size={19} /></span>
-        <span className="station-label"><strong>{station.name}</strong><small>{location(station)}</small></span>
+        <span className="station-label">
+          <strong>{station.name}</strong><small>{location(station)}</small>
+          {isSelected && approximateLocation === null && <small role="status">No map location</small>}
+        </span>
       </button>
       {listeners !== undefined && <span className="listener-count" title={listeners + ' listening'}><Headphones size={13} />{number.format(listeners)}</span>}
       <button className="row-play" aria-label={(isPlaying ? 'Pause ' : 'Play ') + station.name} onClick={() => isPlaying ? player.toggle() : tune(station)}>
@@ -362,9 +383,10 @@ export function App() {
         </section>
 
         <div className="explorer">
-          <section className="map-panel" aria-label="Explore the globe">
-            <Globe points={points} station={selected} onSelect={selectMap} />
-            <div className="map-label"><Compass size={15} /> <span>{catalogStatus === 'ready' ? number.format(points.length) + ' mapped stations' : 'Globe view'}</span></div>
+          <section className="map-panel" ref={mapPanel} aria-label="Explore the globe">
+            <Globe points={points} selection={selection} onSelect={selectMap} />
+            <div className="map-label" role="status"><Compass size={15} /> <span>{approximateLocation ? `Approximate location · ${approximateLocation.name}` :
+              catalogStatus === 'ready' ? number.format(points.length) + ' mapped stations' : 'Globe view'}</span></div>
             <div className="map-hint"><span /> Radio stations</div>
           </section>
 
@@ -392,7 +414,7 @@ export function App() {
                   </div>
                   <button className="icon-button" aria-label={saved.some(item => item.id === selected.id) ? 'Remove saved station' : 'Save station'} disabled={saving !== null}
                     onClick={() => void toggleFavorite(selected)}><Bookmark size={18} fill={saved.some(item => item.id === selected.id) ? 'currentColor' : 'none'} /></button>
-                  <button className="icon-button" aria-label="Close station details" onClick={() => { selectionVersion.current++; setSelected(null) }}><X size={16} /></button>
+                  <button className="icon-button" aria-label="Close station details" onClick={() => { selectionVersion.current++; setSelection(null) }}><X size={16} /></button>
                 </div>}
                 {catalogStatus === 'error' && <div className="empty-state"><p>Could not load the station directory.</p><button className="text-button" onClick={() => setCatalogRetry(value => value + 1)}>Try again</button></div>}
                 {catalogStatus === 'loading' && list.length === 0 && <p className="empty-state" role="status">Loading stations…</p>}

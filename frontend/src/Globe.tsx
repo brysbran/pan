@@ -10,7 +10,8 @@ import placeLabelsUrl from './assets/place-labels.geojson?url'
 import regionBoundariesUrl from './assets/region-boundaries.geojson?url'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import { Minus, Plus, RotateCcw } from 'lucide-react'
-import type { Point, Station } from './api'
+import type { Point } from './api'
+import { stationCoordinates, type StationSelection } from './stationLocation'
 
 const countries = atlas as unknown as Topology<{ countries: GeometryCollection; land: GeometryCollection }>
 const graticule: FeatureCollection<LineString> = { type: 'FeatureCollection', features: [] }
@@ -169,9 +170,9 @@ function pointFeature(point: Point): Feature<GeoPoint> {
   }
 }
 
-export function Globe({ points, station, onSelect }: {
+export function Globe({ points, selection, onSelect }: {
   points: Point[]
-  station: Station | null
+  selection: StationSelection | null
   onSelect(ids: string[]): void
 }) {
   const container = useRef<HTMLDivElement>(null)
@@ -267,21 +268,23 @@ export function Globe({ points, station, onSelect }: {
   }, [ready, points])
 
   useEffect(() => {
-    if (!ready || !map.current) return
-    const source = map.current.getSource<GeoJSONSource>('selected')
-    if (!station || station.latitude === null || station.longitude === null) {
+    const instance = map.current
+    if (!ready || !instance) return
+    const source = instance.getSource<GeoJSONSource>('selected')
+    const station = selection?.station
+    const center = station && stationCoordinates(station)
+    const approximate = selection?.approximateLocation
+    if (center && station) {
+      const [longitude, latitude] = center
+      source?.setData({ type: 'FeatureCollection', features: [pointFeature({ ...station, longitude, latitude })] })
+      instance.flyTo({ center, zoom: Math.max(instance.getZoom(), 3.5), duration: 950, essential: false })
+    } else {
       source?.setData(empty)
-      return
+      if (approximate) {
+        instance.flyTo({ center: approximate.center, zoom: approximate.precision === 'region' ? 5 : 3.5, duration: 950, essential: false })
+      }
     }
-    source?.setData({
-      type: 'FeatureCollection',
-      features: [pointFeature({ ...station, latitude: station.latitude, longitude: station.longitude })],
-    })
-    map.current.flyTo({
-      center: [station.longitude, station.latitude], zoom: Math.max(map.current.getZoom(), 3.5),
-      duration: 950, essential: false,
-    })
-  }, [ready, station])
+  }, [ready, selection])
 
   return <>
     <div className="map-container" ref={container} aria-label="Interactive globe with terrain, places, and radio stations" />
