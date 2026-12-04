@@ -3,15 +3,15 @@ import hashlib
 import os
 import secrets
 from contextlib import asynccontextmanager, suppress
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, EmailStr, StringConstraints
 from psycopg.errors import UniqueViolation
 from pwdlib import PasswordHash
-from sqlalchemy import delete, func, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Text, delete, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.exc import IntegrityError
 
 from .catalog import catalog_worker
@@ -190,11 +190,33 @@ def logout(request: Request, response: Response):
     response.delete_cookie(LEGACY_AUTH_COOKIE)
 
 
-def station_search(search):
-    if not search:
-        return Station.catalog_available
-    fields = func.concat_ws(" ", Station.name, Station.country, Station.region, Station.language, Station.tags)
-    return Station.catalog_available & (func.strpos(func.lower(fields), search) > 0)
+StationPreset = Literal["college", "community", "news-talk", "jazz", "classical", "rock", "pop"]
+PRESET_TAGS: dict[StationPreset, tuple[str, ...]] = {
+    "college": (
+        "college", "college radio", "campus radio", "student radio", "student",
+        "university", "university radio", "radio universitaria", "universitaria",
+    ),
+    "community": ("community", "community radio", "community radio station"),
+    "news-talk": (
+        "news", "local news", "world news", "international news", "news talk",
+        "talk", "talk radio", "local talk", "talk & speech",
+    ),
+    "jazz": ("jazz", "smooth jazz", "classic jazz", "jazz fusion", "vocal jazz", "latin jazz"),
+    "classical": ("classical", "classical music", "classical piano", "classical guitar", "classical baroque"),
+    "rock": ("rock", "classic rock", "alternative rock", "indie rock", "hard rock", "college rock"),
+    "pop": ("pop", "pop music", "dance pop", "indie pop", "synthpop", "k-pop"),
+}
+
+
+def station_search(search: str, preset: StationPreset | None):
+    matches = Station.catalog_available
+    if search:
+        fields = func.concat_ws(" ", Station.name, Station.country, Station.region, Station.language, Station.tags)
+        matches = matches & (func.strpos(func.lower(fields), search) > 0)
+    if preset:
+        tags = func.regexp_split_to_array(func.lower(func.btrim(Station.tags)), r"\s*,\s*", type_=ARRAY(Text))
+        matches = matches & tags.overlap(list(PRESET_TAGS[preset]))
+    return matches
 
 
 @app.get("/api/stations")
@@ -203,9 +225,10 @@ def stations(
     country: str = Query("", max_length=2),
     offset: int = Query(0, ge=0),
     limit: int = Query(30, ge=1, le=60),
+    preset: StationPreset | None = None,
 ):
     search = q.strip().lower()
-    query = select(Station).where(station_search(search))
+    query = select(Station).where(station_search(search, preset))
     if country:
         query = query.where(Station.country_code == country.upper())
     with sessions.begin() as db:
@@ -218,11 +241,11 @@ def stations(
 
 
 @app.get("/api/stations/map")
-def map_stations(q: str = Query("", max_length=120)):
+def map_stations(q: str = Query("", max_length=120), preset: StationPreset | None = None):
     query = select(Station.id, Station.name, Station.latitude, Station.longitude).where(
         Station.latitude.is_not(None),
         Station.longitude.is_not(None),
-        station_search(q.strip().lower()),
+        station_search(q.strip().lower(), preset),
     )
     with sessions.begin() as db:
         return [dict(point) for point in db.execute(query).mappings()]

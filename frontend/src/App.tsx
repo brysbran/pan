@@ -9,6 +9,23 @@ import { trackName, useNowPlaying } from './useNowPlaying'
 const pageSize = 30
 const number = new Intl.NumberFormat()
 const colorClasses = ['peach', 'lavender', 'sage', 'blue']
+const presets = [
+  { id: '', label: 'All stations' },
+  { id: 'college', label: 'College stations' },
+  { id: 'community', label: 'Community radio' },
+  { id: 'news-talk', label: 'News & talk' },
+  { id: 'jazz', label: 'Jazz' },
+  { id: 'classical', label: 'Classical' },
+  { id: 'rock', label: 'Rock' },
+  { id: 'pop', label: 'Pop' },
+] as const
+type Preset = typeof presets[number]
+
+function stationParams(searchTerm: string, preset: Preset) {
+  const params = new URLSearchParams({ q: searchTerm, limit: String(pageSize) })
+  if (preset.id) params.set('preset', preset.id)
+  return params
+}
 
 function stationColor(id: string) {
   return colorClasses[id.charCodeAt(0) % colorClasses.length]
@@ -21,12 +38,12 @@ export function App() {
   const [saving, setSaving] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
+  const [preset, setPreset] = useState<Preset>(presets[0])
   const [selected, setSelected] = useState<Station | null>(null)
   const [area, setArea] = useState<Station[] | null>(null)
   const [stations, setStations] = useState<Station[]>([])
   const [points, setPoints] = useState<Point[]>([])
   const [stationTotal, setStationTotal] = useState<number | null>(null)
-  const [coverage, setCoverage] = useState<number | null>(null)
   const [hasMore, setHasMore] = useState(false)
   const [catalogStatus, setCatalogStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [board, setBoard] = useState<RankedStation[]>([])
@@ -39,6 +56,7 @@ export function App() {
   const [notice, setNotice] = useState('')
   const [loadingMore, setLoadingMore] = useState(false)
   const [catalogRetry, setCatalogRetry] = useState(0)
+  const catalogRequest = useRef<AbortController | null>(null)
   const boardVersion = useRef(0)
   const selectionVersion = useRef(0)
   const dialog = useRef<HTMLDialogElement>(null)
@@ -86,12 +104,15 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController()
-    const params = new URLSearchParams({ q: searchTerm, limit: String(pageSize) })
+    catalogRequest.current = controller
+    const params = stationParams(searchTerm, preset)
     let timer: number | undefined
     setCatalogStatus('loading')
     setStations([])
+    setPoints([])
     setHasMore(false)
     setStationTotal(null)
+    setLoadingMore(false)
     async function load() {
       try {
         const options = { signal: controller.signal }
@@ -104,8 +125,7 @@ export function App() {
         setHasMore(result.has_more)
         setPoints(markers)
         if (typeof result.total === 'number') setStationTotal(result.total)
-        if (!searchTerm) setCoverage(markers.length)
-        if (searchTerm || result.stations.length > 0) setCatalogStatus('ready')
+        if (searchTerm || preset.id || result.stations.length > 0) setCatalogStatus('ready')
         else timer = window.setTimeout(load, 3000)
       } catch {
         if (!controller.signal.aborted) setCatalogStatus('error')
@@ -116,7 +136,7 @@ export function App() {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [searchTerm, catalogRetry])
+  }, [searchTerm, preset, catalogRetry])
 
   useEffect(() => {
     setSaved([])
@@ -134,20 +154,21 @@ export function App() {
   }, [profileOpen])
 
   async function loadMore() {
-    if (loadingMore) return
-    const term = searchTerm
+    const signal = catalogRequest.current?.signal
+    if (loadingMore || !signal || signal.aborted) return
     setLoadingMore(true)
     try {
-      const params = new URLSearchParams({ q: term, offset: String(stations.length), limit: String(pageSize) })
-      const result = await api<StationPage>('/stations?' + params)
-      if (searchInput.current?.value.trim() === term) {
+      const params = stationParams(searchTerm, preset)
+      params.set('offset', String(stations.length))
+      const result = await api<StationPage>('/stations?' + params, { signal })
+      if (!signal.aborted && searchInput.current?.value.trim() === searchTerm) {
         setStations(previous => [...previous, ...result.stations])
         setHasMore(result.has_more)
       }
     } catch {
-      setNotice('Could not load more stations.')
+      if (!signal.aborted) setNotice('Could not load more stations.')
     } finally {
-      setLoadingMore(false)
+      if (!signal.aborted) setLoadingMore(false)
     }
   }
 
@@ -231,8 +252,20 @@ export function App() {
   }
 
   function changeQuery(value: string) {
-    selectionVersion.current++
     setQuery(value)
+    resetStationSelection()
+  }
+
+  function changePreset(value: Preset) {
+    if (value === preset) return
+    catalogRequest.current?.abort()
+    setPreset(value)
+    setSearchTerm(query.trim())
+    resetStationSelection()
+  }
+
+  function resetStationSelection() {
+    selectionVersion.current++
     setArea(null)
     setSelected(null)
     setTab('stations')
@@ -283,12 +316,17 @@ export function App() {
           <input type="search" ref={searchInput} value={query} maxLength={120} placeholder="Search station, country, or genre" aria-label="Search station, country, language, or genre" onChange={event => changeQuery(event.target.value)} />
           {query && <button aria-label="Clear search" onClick={() => { changeQuery(''); searchInput.current?.focus() }}><X size={16} /></button>}
         </label>
+        <div className="station-presets" role="group" aria-label="Station filters">
+          {presets.map(option => <button key={option.id} type="button" aria-pressed={preset === option} onClick={() => changePreset(option)}>
+            {option.label}
+          </button>)}
+        </div>
       </section>
 
       <div className="explorer">
         <section className="map-panel" aria-label="Explore the globe">
           <Globe points={points} station={selected} onSelect={selectMap} />
-          <div className="map-label"><Compass size={15} /> <span>{coverage === null ? 'Globe view' : number.format(coverage) + ' mapped stations'}</span></div>
+          <div className="map-label"><Compass size={15} /> <span>{catalogStatus === 'ready' ? number.format(points.length) + ' mapped stations' : 'Globe view'}</span></div>
           <div className="map-hint"><span /> Radio stations</div>
         </section>
 
@@ -301,8 +339,8 @@ export function App() {
           <div className="panel-content">
             {tab === 'stations' ? <>
               <div className="panel-heading">
-                <h2>{area ? 'Stations here' : searchTerm ? 'Search results' : 'Discover stations'}</h2>
-                {area && <button className="text-button" onClick={() => setArea(null)}>Show all</button>}
+                <h2>{area ? 'Stations here' : searchTerm ? 'Search results' : preset.id ? preset.label : 'Discover stations'}</h2>
+                {area && <button className="text-button" onClick={() => setArea(null)}>Back to results</button>}
               </div>
               {!area && stationTotal !== null && catalogStatus === 'ready' && stationTotal > 0 &&
                 <p className="panel-description">{number.format(stationTotal)} {stationTotal === 1 ? 'station' : 'stations'}</p>}
@@ -320,7 +358,7 @@ export function App() {
               </div>}
               {catalogStatus === 'error' && <div className="empty-state"><p>Could not load the station directory.</p><button className="text-button" onClick={() => setCatalogRetry(value => value + 1)}>Try again</button></div>}
               {catalogStatus === 'loading' && list.length === 0 && <p className="empty-state" role="status">Loading stations…</p>}
-              {catalogStatus === 'ready' && list.length === 0 && <p className="empty-state">No stations found. Try a different search.</p>}
+              {catalogStatus === 'ready' && list.length === 0 && <p className="empty-state">No stations found. Try a different search or filter.</p>}
               <ul className="station-list">{list.map(station => stationRow(station))}</ul>
               {!area && hasMore && <button className="more-button" disabled={loadingMore} onClick={loadMore}>{loadingMore ? 'Loading…' : 'Load more stations'} <ChevronDown size={16} /></button>}
             </> : <>
