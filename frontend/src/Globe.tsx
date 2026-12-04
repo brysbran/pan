@@ -29,6 +29,7 @@ for (let longitude = -180; longitude < 180; longitude += 30) {
 const empty: FeatureCollection = { type: 'FeatureCollection', features: [] }
 const start: [number, number] = [-17, 25]
 const startZoom = 1.65
+const reliefZoom = 5
 function mapLabel(
   kind: 'country' | 'region' | 'city',
   tier: number,
@@ -83,6 +84,13 @@ const style: StyleSpecification = {
     graticule: { type: 'geojson', data: graticule },
     'place-labels': { type: 'geojson', data: placeLabelsUrl },
     'region-boundaries': { type: 'geojson', data: regionBoundariesUrl, maxzoom: 9 },
+    elevation: {
+      type: 'raster-dem',
+      tiles: ['https://tiles.mapterhorn.com/{z}/{x}/{y}.webp'],
+      encoding: 'terrarium',
+      tileSize: 512,
+      attribution: '<a href="https://mapterhorn.com/attribution/">© Mapterhorn</a>',
+    },
     stations: { type: 'geojson', data: empty, cluster: true, clusterRadius: 33, clusterMaxZoom: 8 },
     selected: { type: 'geojson', data: empty },
   },
@@ -90,6 +98,15 @@ const style: StyleSpecification = {
     { id: 'ocean', type: 'background', paint: { 'background-color': '#141425' } },
     { id: 'grid', type: 'line', source: 'graticule', paint: { 'line-color': '#949cd3', 'line-opacity': 0.16, 'line-width': 0.6 } },
     { id: 'land', type: 'fill', source: 'countries', paint: { 'fill-color': '#353853' } },
+    {
+      id: 'topography', type: 'hillshade', source: 'elevation', minzoom: reliefZoom,
+      paint: {
+        'hillshade-exaggeration': ['interpolate', ['linear'], ['zoom'], reliefZoom, 0, 7, 0.52],
+        'hillshade-highlight-color': '#c4c8e4',
+        'hillshade-shadow-color': '#0f1020',
+        'hillshade-accent-color': '#212338',
+      },
+    },
     {
       id: 'borders', type: 'line', source: 'countries',
       paint: {
@@ -250,7 +267,7 @@ export function Globe({ points, station, onSelect }: {
   }, [ready, station])
 
   return <>
-    <div className="map-container" ref={container} aria-label="Interactive globe with countries, states, cities, and radio stations" />
+    <div className="map-container" ref={container} aria-label="Interactive globe with terrain, places, and radio stations" />
     {unavailable && <p className="map-notice" role="status">The globe needs WebGL. Use the station list to explore and listen.</p>}
     {ready && <div className="map-controls" aria-label="Map controls">
       <button title="Zoom in" aria-label="Zoom in" onClick={() => map.current?.zoomIn()}><Plus size={18} /></button>
